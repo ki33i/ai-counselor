@@ -6,10 +6,13 @@
  *
  * 두 가지 방식을 OR로 결합합니다 (서로 다른 종류의 미탐을 보완):
  *  1) 키워드 규칙 (`crisis-keywords.ts`) — 명시적 표현은 확실하게 잡습니다.
- *  2) 직접 학습한 분류기 (`crisis-model.ts`) — 관용 표현 오탐을 피하고, 표현 변화에 대응합니다.
+ *  2) 직접 학습한 분류기 두 채널:
+ *     - 나이브 베이즈 (`crisis-model.ts`) — n-gram 근거가 그대로 보입니다.
+ *     - 임베딩 + kNN (`crisis-embedding.ts`) — 오타·발음·띄어쓰기 변화에 강간합니다.
  */
 
 import { classifyCrisis } from "@/lib/counseling/crisis-keywords";
+import { scoreCrisisEmbedding } from "@/lib/counseling/crisis-embedding";
 import { scoreCrisisModel } from "@/lib/counseling/crisis-model";
 
 export interface CrisisResource {
@@ -29,14 +32,22 @@ export interface CrisisDetection {
   detected: boolean;
   /** 키워드 규칙으로 감지된 경우 그 라벨 */
   keyword: string | null;
-  /** 분류 모델이 계산한 위기 확률 */
+  /** 나이브 베이즈 모델의 위기 확률 */
   modelProbability: number;
+  /** 임베딩+kNN 채널의 위기 확률 */
+  embeddingProbability: number;
 }
 
 export function analyzeCrisis(text: string): CrisisDetection {
   const keyword = classifyCrisis(text);
-  const model = scoreCrisisModel(text);
-  return { detected: keyword !== null || model.positive, keyword, modelProbability: model.probability };
+  const nb = scoreCrisisModel(text);
+  const emb = scoreCrisisEmbedding(text);
+  return {
+    detected: keyword !== null || nb.positive || emb.positive,
+    keyword,
+    modelProbability: nb.probability,
+    embeddingProbability: emb.probability,
+  };
 }
 
 export function detectCrisis(text: string): boolean {

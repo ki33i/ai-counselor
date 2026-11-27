@@ -31,20 +31,24 @@ export const CRISIS_MODEL_META = {
 };
 
 function normalize(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, " ").replace(/\s+/g, " ").trim();
 }
 
-/** 문장 → 문자 n-gram 집합 (학습 스크립트와 동일한 규칙) */
+const encoder = new TextEncoder();
+
+/**
+ * 문장 → 바이트(코드포인트) n-gram 집합.
+ * 학습 스크립트(scripts/train-crisis-model.mjs)의 features()를 그대로 옮긴 것입니다. 둘이 어긋나면
+ * 모델 가중치가 다른 특징과 매칭되어 조용히 성능이 떨어집니다. npm test 가 이를 감지합니다.
+ */
 function features(text: string): Set<string> {
   const out = new Set<string>();
-  for (const token of normalize(text).split(" ").filter(Boolean)) {
+  const normalized = normalize(text).replace(/ /g, "");
+  for (const source of [text, normalized]) {
+    if (!source) continue;
+    const cps = String.fromCharCode(...encoder.encode(source));
     for (let n = MIN; n <= MAX; n++) {
-      if (token.length < n) continue;
-      for (let i = 0; i + n <= token.length; i++) out.add(token.slice(i, i + n));
+      for (let i = 0; i + n <= cps.length; i++) out.add(cps.slice(i, i + n));
     }
   }
   return out;

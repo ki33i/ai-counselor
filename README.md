@@ -61,26 +61,28 @@ src/
 │   ├── rate-limit.ts            # IP 기반 레이트 리밋 (메모리, 고정 윈도우)
 │   └── counseling/
 │       ├── system-prompt.ts     # 상담사 역할·한계·안전 원칙
-│       ├── crisis.ts            # 위기 감지 결합(규칙 OR 모델) + 도움 창구 목록
+│       ├── crisis.ts            # 위기 감지 결합(규칙 OR NB OR 임베딩) + 도움 창구 목록
 │       ├── crisis-keywords.ts   # 위기 키워드 규칙 (데이터로 분리)
-│       ├── crisis-model.ts      # 직접 학습한 분류기 추론 (런타임 의존성 0)
-│       └── crisis-model.json    # 학습 결과 (npm run crisis:train이 생성)
+│       ├── crisis-model.ts      # NB 분류기 추론 (런타임 의존성 0)
+│       ├── crisis-model.json    # NB 학습 결과
+│       ├── crisis-embedding.ts  # 임베딩(해시 256차원) + kNN 보정 추론
+│       └── crisis-embedding.json# 임베딩 학습 결과 (가중치 + 학습 벡터)
 └── types/chat.ts
 data/crisis-samples.tsv          # 분류기 학습 데이터
 scripts/
 ├── ai-local.mjs                 # 로컬 모델(llama.cpp/Ollama) 실행
 ├── prompt-eval.mjs              # 모델 비교용 프롬프트 평가 (npm run ai:prompt)
-├── train-crisis-model.mjs       # 위기 분류기 학습 (npm run crisis:train)
+├── train-crisis-model.mjs       # 두 분류기 학습 (npm run crisis:train)
 └── eval-crisis.mjs              # 위기 감지 회귀 테스트 (npm test)
 docs/
 ├── local-model.md               # 로컬 모델 실제 측정 결과
-└── crisis-classifier.md         # 직접 학습한 분류기 설계·성능·한계
+└── crisis-classifier.md         # 3중 안전망 설계·성능·한계
 ```
 
 ## 안전 설계 원칙
 
 1. **역할 한계 명시**: 진단·약물 조언을 하지 않고, 필요 시 전문가 연결을 권합니다.
-2. **이중 안전장치**: 모델(시스템 프롬프트)과 별개로 서버에서 위기 신호를 감지해 UI에 도움 창구(109, 1577-0199, 1388, 112/119)를 표시합니다. 감지는 **키워드 규칙 + 직접 학습한 분류기**를 OR 결합하고, LLM 장애와 무관하게 동작합니다.
+2. **다중 안전장치**: LLM(시스템 프롬프트)과 별개로 서버에서 위기 신호를 감지해 UI에 도움 창구(109, 1577-0199, 1388, 112/119)를 표시합니다. 감지는 **키워드 규칙 + NB 분류기 + 임베딩/kNN** 3채널 OR 결합으로, LLM 장애와 무관하게 동작합니다.
 3. **AI 고지**: 사용자에게 AI임을 항상 명확히 알립니다.
 4. **도움 창구 상시 접근**: 위기 신호가 없어도 화면에 "도움 받을 곳 보기" 버튼을 항상 두어, 감지가 놓친 경우에도 사용자가 직접 안내를 열 수 있습니다.
 5. **API 키 보호**: 제공자 클라이언트는 `server-only`로 서버에서만 생성됩니다. (로컬 모델을 쓰면 키 자체가 불필요)
@@ -88,8 +90,9 @@ docs/
 ## 직접 만든 AI (외부 모델 없이도 동작)
 
 - **로컬 모델 서빙**: `npm run ai:local` → llama.cpp/Ollama를 띄우고 앱을 OpenAI 호환으로 연결. 측정 결과는 [docs/local-model.md](docs/local-model.md)
-- **위기 분류기 직접 학습**: 문자 n-gram 나이브 베이즈를 의존성 없이 학습(`npm run crisis:train`)하고 추론은 서버에서 <1ms.
-  설계·성능·한계·다음 단계는 [docs/crisis-classifier.md](docs/crisis-classifier.md)
+- **위기 분류기 직접 학습**: 문자 n-gram NB + 해시 임베딩(kNN 보정) 2채널을 의존성 없이 학습(`npm run crisis:train`)하고 추론은 서버에서 수 ms.
+  교차검증 재현율 **77.3%**(시드 345문장, 임계값 0.45), 오타·발음 변화("죽고 시퍼요")까지 잡음.
+  설계·성능·한계는 [docs/crisis-classifier.md](docs/crisis-classifier.md)
 
 ```bash
 npm test                 # 위기 감지 회귀 테스트
@@ -99,12 +102,12 @@ npm run ai:prompt        # 모델별 상담 품질 비교
 
 ## 로드맵
 
-- [x] 위기 신호 감지: 키워드 규칙 + **직접 학습한 분류기** (교차검증 재현율 73.9%, 시드 데이터 기준)
+- [x] 위기 신호 감지: 키워드 규칙 + NB + **임베딩/kNN 3중 결합** (교차검증 재현율 77.3%, 시드 데이터 기준)
 - [x] 레이트 리밋 / 남용 방지 (현재: 메모리 기반 — 다중 인스턴스 배포 시 Redis 등으로 교체 필요)
 - [x] AI 제공자 추상화 (Claude / 무료 OpenAI 호환 / 로컬 모델 / mock)
 - [x] 모델 권장선 실측 (로컬 8B), 프롬프트 평가 스크립트
 - [ ] 사용자 인증 및 상담 기록 저장 (민감정보 암호화)
-- [ ] 위기 분류기: 전문가 검수 데이터 확보, 임베딩 채널 추가
+- [ ] 위기 분류기: 전문가 검수 데이터 확보, 외부 한국어 임베딩(KURE) 옵션, 대화 맥락 반영
 - [ ] 로컬 모델 지연 개선 (대화별 세션/KV 캐시 재사용, 작은 모델로 초안 + 재작성)
 - [ ] 이용약관·개인정보처리방침, 서비스 이용 전 동의 화면
 - [ ] 상담 품질 평가 자동화 (LLM-as-judge 보조 + 사람 평가)

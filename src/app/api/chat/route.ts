@@ -67,7 +67,7 @@ export async function POST(request: Request) {
   if (crisis.detected) {
     // 어떤 방식으로 잡혔는지 로그에 남겨, 모델/키워드 각각의 기여도를 나중에 확인할 수 있게 합니다.
     console.log(
-      `[crisis] keyword=${crisis.keyword ?? "-"} model=${crisis.modelProbability.toFixed(2)}`,
+      `[crisis] keyword=${crisis.keyword ?? "-"} nb=${crisis.modelProbability.toFixed(2)} emb=${crisis.embeddingProbability.toFixed(2)}`,
     );
   }
 
