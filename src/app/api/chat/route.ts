@@ -1,6 +1,6 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { COUNSELOR_MODEL, MAX_OUTPUT_TOKENS, getAnthropicClient } from "@/lib/anthropic";
-import { detectCrisis } from "@/lib/counseling/crisis";
+import { getAiProvider, type AiProvider } from "@/lib/ai";
+import { readDeltas } from "@/lib/ai/types";
+import { analyzeCrisis } from "@/lib/counseling/crisis";
 import { COUNSELOR_SYSTEM_PROMPT } from "@/lib/counseling/system-prompt";
 import { getClientIp, rateLimit } from "@/lib/rate-limit";
 import { CRISIS_HEADER, type ChatMessage } from "@/types/chat";
@@ -11,6 +11,8 @@ const MAX_MESSAGE_LENGTH = 4000;
 /** 남용 방지: IP당 5분에 30회. 상담 대화 흐름을 방해하지 않을 정도로 넉넉하게 잡습니다. */
 const RATE_LIMIT_COUNT = 30;
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+
+const MAX_OUTPUT_TOKENS = 1024;
 
 function parseMessages(body: unknown): ChatMessage[] | null {
   if (typeof body !== "object" || body === null) return null;
@@ -61,39 +63,46 @@ export async function POST(request: Request) {
     return Response.json({ error: "메시지 형식이 올바르지 않습니다." }, { status: 400 });
   }
 
-  const crisisDetected = detectCrisis(messages[messages.length - 1].content);
+  const crisis = analyzeCrisis(messages[messages.length - 1].content);
+  if (crisis.detected) {
+    // 어떤 방식으로 잡혔는지 로그에 남겨, 모델/키워드 각각의 기여도를 나중에 확인할 수 있게 합니다.
+    console.log(
+      `[crisis] keyword=${crisis.keyword ?? "-"} model=${crisis.modelProbability.toFixed(2)}`,
+    );
+  }
 
-  let anthropic: Anthropic;
+  let ai: AiProvider;
   try {
-    anthropic = getAnthropicClient();
+    ai = getAiProvider();
   } catch (error) {
     console.error(error);
     return Response.json({ error: "서버 설정 오류입니다. 관리자에게 문의하세요." }, { status: 500 });
   }
 
-  const stream = anthropic.messages.stream(
-    {
-      model: COUNSELOR_MODEL,
-      max_tokens: MAX_OUTPUT_TOKENS,
+  const deltas = readDeltas(
+    ai.streamText({
       system: COUNSELOR_SYSTEM_PROMPT,
       messages,
-    },
-    { signal: request.signal },
+      maxTokens: MAX_OUTPUT_TOKENS,
+      signal: request.signal,
+    }),
   );
 
   const encoder = new TextEncoder();
   const body$ = new ReadableStream<Uint8Array>({
-    start(controller) {
-      stream.on("text", (delta) => controller.enqueue(encoder.encode(delta)));
-      stream.on("end", () => controller.close());
-      stream.on("error", (error) => {
-        console.error("Anthropic stream error:", error);
+    async pull(controller) {
+      try {
+        const { value, done } = await deltas.next();
+        if (done) controller.close();
+        else controller.enqueue(encoder.encode(value));
+      } catch (error) {
+        // 스트림이 이미 시작된 뒤에는 상태 코드를 바꿀 수 없으므로 연결을 끊습니다.
+        console.error(`${ai.name}/${ai.model} stream error:`, error);
         controller.error(error);
-      });
-      stream.on("abort", () => controller.close());
+      }
     },
-    cancel() {
-      stream.abort();
+    async cancel() {
+      await deltas.close();
     },
   });
 
@@ -101,7 +110,7 @@ export async function POST(request: Request) {
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
       "Cache-Control": "no-store",
-      [CRISIS_HEADER]: String(crisisDetected),
+      [CRISIS_HEADER]: String(crisis.detected),
     },
   });
 }

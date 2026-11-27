@@ -6,7 +6,12 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "ai:local": "node scripts/ai-local.mjs",
+    "ai:prompt": "node scripts/prompt-eval.mjs",
+    "crisis:train": "node scripts/train-crisis-model.mjs",
+    "crisis:test": "node scripts/eval-crisis.mjs",
+    "test": "npm run crisis:test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

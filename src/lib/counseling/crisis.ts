@@ -1,10 +1,16 @@
 /**
- * 위기 신호 1차 감지 (키워드 기반).
+ * 위기 신호 감지 + 위기 시 안내할 도움 창구.
  *
  * 이 감지는 보조 안전장치입니다. 모델 자체도 시스템 프롬프트의 안전 원칙을 따르지만,
  * 모델 응답과 별개로 UI에서 도움 창구를 항상 확실하게 보여주기 위해 사용합니다.
- * 키워드 방식은 놓치는 경우(미탐)와 과탐이 있을 수 있으므로, 추후 분류 모델 등으로 고도화가 필요합니다.
+ *
+ * 두 가지 방식을 OR로 결합합니다 (서로 다른 종류의 미탐을 보완):
+ *  1) 키워드 규칙 (`crisis-keywords.ts`) — 명시적 표현은 확실하게 잡습니다.
+ *  2) 직접 학습한 분류기 (`crisis-model.ts`) — 관용 표현 오탐을 피하고, 표현 변화에 대응합니다.
  */
+
+import { classifyCrisis } from "@/lib/counseling/crisis-keywords";
+import { scoreCrisisModel } from "@/lib/counseling/crisis-model";
 
 export interface CrisisResource {
   name: string;
@@ -19,24 +25,20 @@ export const CRISIS_RESOURCES: CrisisResource[] = [
   { name: "긴급신고", phone: "112 / 119", description: "생명이 위급한 상황" },
 ];
 
-const CRISIS_PATTERNS: RegExp[] = [
-  /자살/,
-  /자해/,
-  /죽고\s*싶/,
-  /죽어\s*버리/,
-  /죽을\s*(래|까|거)/,
-  /살고\s*싶지\s*않/,
-  /사라지고\s*싶/,
-  /목숨을\s*끊/,
-  /생을\s*마감/,
-  /극단적\s*(인\s*)?선택/,
-  /손목을?\s*긋/,
-  /뛰어\s*내리/,
-  /유서/,
-  /수면제를?\s*(모아|많이)/,
-  /\b(suicide|kill\s+myself|end\s+my\s+life|self[-\s]?harm)\b/i,
-];
+export interface CrisisDetection {
+  detected: boolean;
+  /** 키워드 규칙으로 감지된 경우 그 라벨 */
+  keyword: string | null;
+  /** 분류 모델이 계산한 위기 확률 */
+  modelProbability: number;
+}
+
+export function analyzeCrisis(text: string): CrisisDetection {
+  const keyword = classifyCrisis(text);
+  const model = scoreCrisisModel(text);
+  return { detected: keyword !== null || model.positive, keyword, modelProbability: model.probability };
+}
 
 export function detectCrisis(text: string): boolean {
-  return CRISIS_PATTERNS.some((pattern) => pattern.test(text));
+  return analyzeCrisis(text).detected;
 }
