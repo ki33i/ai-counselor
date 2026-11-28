@@ -40,6 +40,7 @@ function nbSum(text: string): number | null {
     if (w !== undefined) diffs.push(w);
   }
   if (diffs.length === 0) return null;
+  // 합 / √n: 긴 문장이 무조건 위기로 몰리지 않고, 짧은 문장이 과소평가되지 않게
   return diffs.reduce((a, b) => a + b, 0) / Math.sqrt(diffs.length) + model.prior;
 }
 

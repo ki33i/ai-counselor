@@ -1,1 +1,1 @@
-{"version":3,"trainedAt":"2026-11-28","mode":"or","nbThreshold":0.7,"embThreshold":0.6,"guard":true,"cv":{"precision":0.908,"recall":0.904}}
+{"version":3,"trainedAt":"2026-11-28","mode":"or","nbThreshold":0.5,"embThreshold":0.7,"guard":true,"cv":{"precision":0.894,"recall":0.894}}
