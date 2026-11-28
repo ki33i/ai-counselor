@@ -13,7 +13,10 @@
     "crisis:test": "node scripts/eval-crisis.mjs",
     "test": "node scripts/check-models.mjs && node scripts/eval-crisis.mjs",
     "crisis:eval": "node scripts/eval-precision.mjs",
-    "crisis:check": "node scripts/check-models.mjs"
+    "crisis:check": "node scripts/check-models.mjs",
+    "review": "node scripts/review-crisis.mjs",
+    "review:collect": "node scripts/review-crisis.mjs collect",
+    "crisis:real": "node scripts/eval-real.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

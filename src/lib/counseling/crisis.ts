@@ -31,8 +31,8 @@ export const CRISIS_MODEL_META = CRISIS_RULE_META;
 
 export interface CrisisDetection {
   detected: boolean;
-  /** 어떤 경로로 판정했는지: keyword | stats | guard | below */
-  by: "keyword" | "stats" | "guard" | "below";
+  /** 어떤 경로로 판정했는지: keyword | stats | guard | negation | below */
+  by: "keyword" | "stats" | "guard" | "negation" | "below";
   /** 키워드 규칙 라벨 */
   keyword: string | null;
   /** 정밀도 가드가 막은 경우 그 이유 */

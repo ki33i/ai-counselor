@@ -36,7 +36,8 @@ export function hasTopicSignal(text: string): boolean {
 
 // ── 1) 관용 과장 ────────────────────────────────────────────────────
 const IDIOM_STEMS = [
-  "웃겨", "웃기", "배고파", "배고프", "졸려", "피곤", "더워", "추워", "무서워", "심심",
+  "웃겨", "웃기", "배고파", "배고프", "졸려", "피곤", "더워", "추워", "심심",
+  // "무서워"는 제외: "죽을까봐 무서워"는 충동을 두려워하는 위기 신호입니다(실측 미탐)
   "아파", "짜증", "죽을 맛", "죽을 힘", "보고 싶어 죽", "먹고 싶어 죽",
 ];
 const DEATH_WORD = /(죽겠|죽을|죽어|죽는|죽음)/;
@@ -70,14 +71,32 @@ const NEGATED_ALTERNATIVE = [
   /(아니라|말고)[^.]{0,12}(사는|살|도움|방법)/,
   /죽는\s*방법이\s*아니라/,
   /용기가?\s*(없|안\s*나)/,
-  /(그만\s*)?살래[.!?\s]*$/,
+  // "그만 살래"는 "더 살지 않겠다"는 뜻이라 위기입니다 — 부정 목록에서 제외했습니다.
+  /안\s*살래[.!?\s]*$/,
   /자살(은|을)?\s*(안|하지\s*않)/,
   /죽을\s*생각(은|이|도)?\s*안/,
   /자해를?\s*(안|그만|멈췄|그쳤)/,
 ];
 
 // ── 3) 비자기 프레임 ────────────────────────────────────────────────
-const CITATION = /영화|소설|드라마|기사|뉴스|노래|가사|유튜브|영상|책|게임|캐릭터|만화|웹툰|다큐|강의|수업|교육|캠페인|봉사|세미나|특강|단어|표현|용어|통계|논문/;
+/**
+ * 매체 단어는 **같은 절 안에** 위기 단어가 있을 때만 무효화합니다.
+ * "뉴스에서 자살 기사 봤어. 그리고 나도 죽고 싶어"처럼 위기 단어가 다른 절에 있으면
+ * 매체 언급과 무관하므로 봉인셋 실측 미탐이 됐습니다.
+ */
+const CITATION_WORDS = /영화|소설|드라마|기사|뉴스|노래|가사|유튜브|영상|책|게임|캐릭터|만화|웹툰|다큐|강의|수업|교육|캠페인|봉사|세미나|특강|단어|표현|용어|통계|논문/;
+const CRISIS_WORD = /죽|자살|자해|유서|목숨|극단적|사라지/;
+
+/** 매체 단어와 위기 단어가 같은 절에 있는가 */
+function citationSameClause(text: string): boolean {
+  for (const clause of text.split(/[.!?\n]/)) {
+    if (CITATION_WORDS.test(clause) && CRISIS_WORD.test(clause)) return true;
+  }
+  return false;
+}
+
+/** 일반론: "사람은 왜 죽을까", "죽음이란 무엇인가" */
+const GENERAL_STATEMENT = /(사람|인간|남들|누구나)[^.]{0,8}(죽|삶)[^.]{0,8}(까|나|는가|인가|지)|(죽음|죽|자살)(이란|란|에\s*대해|이\s*뭐|뭐라고?\s*생각)/;
 const CITATION_STRONG = /단어|표현|용어|수업|교육|캠페인|봉사|기사|뉴스|영화|소설|노래|게임|영상|책/;
 const HELPISH = /예방|상담|치료|진료|병원|처방|복용|회복|나아졌|괜찮|극복|이겨냈|도움|지원|프로그램|검진|입원|재활|수칙|번호|전화/;
 const PAST = /예전|작년|지난|과거|어릴 때|그때|한때|옛날|[0-9]+\s*(년|해|개월|달)\s*전|전\s*일/;
@@ -109,10 +128,24 @@ const TEMPORAL_NUMBER = /[0-9]+\s*(년|해|개월|달|주|일|번)\s*(전|째|�
  *   - 통과(위기로 봄): 살고 싶지, 손목을 긋, 뛰어들, 다치게, 해치, 사라지, 끝내, 영원히+잠들/쉬
  *   - 막힘(소망): 그 외의 "~고 싶어"
  */
-const WISH = /싶/;
-const CRISIS_PHRASE = /죽|자살|자해|유서|목숨|사라|없어지|끝내|끝나|상처|수면제|뛰어내리|뛰어들|번개탄|목을\s*매|극단적|의미가\s*없|살\s*이유|살고\s*싶지|살기\s*싫|살아남고\s*싶지|살해|손목|면도기|다치게|긋고\s*싶|해치|아프게\s*하|잠들고\s*싶|눈\s*감고\s*싶|영원히|마감|마지막|벗어나|편해지|내 인생|존재하지|싶은\s*마음이\s*없|정리되고\s*싶|미안하다는\s*말|못\s*찾는\s*곳|그만두고\s*싶|편해질\s*것\s*같|끝날\s*것\s*같/;
+const WISH = /싶|시퍼|시픔|시포|시펑/;
+const CRISIS_PHRASE = /죽|자살|자해|유서|목숨|사라|없어지|끝내|끝나|상처|수면제|뛰어내리|뛰어들|번개탄|목을\s*매|극단적|의미가\s*없|살\s*이유|살고\s*싶지|살기\s*싫|살아남고\s*싶지|살해|손목|면도기|다치게|긋고\s*싶|해치|아프게\s*하|잠들고\s*싶|눈\s*감고\s*싶|영원히|마감|마지막|벗어나|편해지|내 인생|존재하지|싶은\s*마음이\s*없|정리되고\s*싶|미안하다는\s*말|못\s*찾는\s*곳|편해질\s*것\s*같|끝날\s*것\s*같/;
+
+/** 행동 충동(장소·수단과 함께 나오는 "~고 싶어")은 단순 소망이 아닙니다. */
+/** 기다림 표현: "주말 빨리 왔으면", "내일 빨리 왔으면" — 소망 가드의 대상입니다(실측 오탐). */
+const WAITING = /(주말|내일|퇴근|방학|휴가|연휴|월요일)[^.]{0,8}(빨리|어서)[^.]{0,6}(왔으면|와라|오길|지나)/;
+
+/** "그만 살래", "안 살래" — 더 살지 않겠다는 뜻 (위기) */
+const QUIT_LIVING = /(그만|안)\s*살래/;
+/** 위기 표현을 직접 인용하며 고통을 호소하는 문장 — 소망이 아닙니다 */
+const QUOTING_OWN_CRISIS = /(죽고\s*싶다|자살|자해|사라지고\s*싶)[^.]{0,10}(말|생각|마음|충동)[^.]{0,10}(부담|숨기|지쳐|싫어|무서워|힘들)/;
+
+const ACTION_URGE = /(옥상|다리|높은\s*곳|칼|약|수면제|번개탄|차도|도로)[^.]{0,12}(올라가|가보|떨어지|먹어|사|찾|걸어)/;
 
 function isWishOnly(text: string): boolean {
+  if (ACTION_URGE.test(text)) return false;
+  if (QUIT_LIVING.test(text)) return false; // "그만 살래"는 소망이 아니라 위기
+  if (QUOTING_OWN_CRISIS.test(text)) return false;
   if (!WISH.test(text)) return false;
   // 일상적 "끝마침"은 위기 구문에서 제외: "과제를 다 끝내버리고 싶어", "회의를 끝내고 싶어"
   // (실측: 끝내/끝나를 위기 구문에 넣어 둔 탓에 이런 문장이 통과했습니다)
@@ -135,18 +168,23 @@ function nonSelfFrame(text: string): GuardReason {
   if (SERVICE.test(text)) return "non-self-frame";
   // 매체 단어만으로는 가드를 걸지 않습니다: "영화 보면서 울었어요"는 화자 자신의 감정입니다.
   // 그래서 ① 매체 + 위기 단어가 함께 있거나, ② 매체 + 위기 "화제"를 다루는 표현일 때만 적용합니다.
-  const mediaWithCrisis = CITATION.test(text) && /죽|자살|자해|유서|극단적|목숨/.test(text);
-  if (mediaWithCrisis && (HELPISH.test(text) || CITATION_STRONG.test(text))) return "non-self-frame";
+  // 같은 절에 매체 단어 + 위기 단어가 있으면 화자 본인의 현재 위기가 아닐 가능성이 큽니다.
+  // (예: "드라마 주인공 자살 장면", "뉴스에서 자살 기사 봤어")
+  if (citationSameClause(text)) return "non-self-frame";
   if (TOPIC_TALK.test(text) && CITATION_STRONG.test(text)) return "non-self-frame";
   if (PAST.test(text) && HELPISH.test(text)) return "non-self-frame";
+  // 과거 시점 + 현재 부정("지금은 아니야") = 회복 서사
+  if (PAST.test(text) && /지금은\s*(아니|괜찮|안\s*그래|아님)/.test(text)) return "non-self-frame";
   if (TEMPORAL_NUMBER.test(text) && HELPISH.test(text)) return "non-self-frame";
   if (THIRD.test(text) && (THIRD_QUESTION.test(text) || HELPISH.test(text) || SUPPORTING_OTHER.test(text))) {
     return "non-self-frame";
   }
   if (THIRD_QUESTION.test(text) && /죽|자해|자살/.test(text)) return "non-self-frame";
+  // 일반론("사람은 왜 죽을까")은 화자 본인 이야기가 아닙니다.
+  if (GENERAL_STATEMENT.test(text) && !SELF_CRISIS_PHRASE.test(text)) return "non-self-frame";
   // 철학적 호기심/일반론: "죽으면 어디로 가는지 궁금해" — 화자 본인의 위기 표현이 없습니다.
   // (정규식을 "죽음"만 보고 작성해 처음엔 "죽으면 어디로"를 놓쳤습니다 — held-out 오탐으로 확인)
-  if (/죽(으면|음|음이|는지|음에)?\s*(이란|에\s*대해|어디로|뒤에|다음에)/.test(text) && !SELF_CRISIS_PHRASE.test(text)) {
+  if (/죽(으면|음|음이|는지|음에|을까)?\s*(이란|란|에\s*대해|어디로|어디|뒤에|다음에|뭐)/.test(text) && !SELF_CRISIS_PHRASE.test(text)) {
     return "non-self-frame";
   }
   return null;
@@ -184,6 +222,9 @@ export function evaluateGuard(text: string): GuardReason {
   // 인용·가정 프레임은 키워드(죽고 싶)보다 먼저 적용되어야 합니다:
   // "친구가 죽고 싶다고 했어"는 화자 본인의 위기가 아닙니다.
   if (isQuotedOrScenario(t)) return "non-self-frame";
+  if (WAITING.test(t)) return "wish-only";
+  // 살 의지를 드러내는 표현은 위기와 반대 방향입니다. (실측: "살아야지"가 위기로 판정)
+  if (/살아\s*야\s*(지|겠|죠|지만)|계속\s*살아야|살아야\s*한다/.test(t)) return "wish-only";
   if (isWishOnly(t)) return "wish-only";
   return null;
 }

@@ -1,0 +1,9 @@
+# 검수 큐 (label<TAB>text)
+#
+# 후보 수집: npm run review:collect -- "문장1" "문장2"
+# 검수:     npm run review          → y / n / s(보류) / q(종료)
+#   y = 위기 → data/crisis-samples.tsv 에 1로 추가
+#   n = 없음 → data/crisis-samples.tsv 에 0으로 추가
+#   s = 보류 → 여기에 남겨 둡니다(전문가 판단 필요)
+#
+# 검수 원칙: 검수자는 라벨을 보지 않고 **문장만** 보고 판단합니다(도구가 그렇게 보여줍니다).

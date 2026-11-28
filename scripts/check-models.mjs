@@ -95,3 +95,19 @@ check(dates.size === 1, "세 모델이 같은 날짜에 학습됨 (오래된 파
 
 console.log(`\n${failed === 0 ? "모델 파일 정합성 OK" : `${failed}개 실패`}`);
 process.exit(failed === 0 ? 0 : 1);
+
+// ── 5) 평가셋 오염 방지 (현실 말투 평가셋이 학습 데이터에 섞이면 지표가 무의미) ──
+{
+  const norm = (t) => t.replace(/\s+/g, "").replace(/[.,!?~…'"“”]/g, "");
+  const trainKeys = new Set(loadTsv("data/crisis-samples.tsv").map((r) => norm(r.text)));
+  for (const file of ["data/real-tune.tsv", "data/real-test-sealed.tsv"]) {
+    const rows = loadTsv(file);
+    const overlap = rows.filter((r) => trainKeys.has(norm(r.text)));
+    check(overlap.length === 0, `${file}: 학습셋과 겹치지 않음(평가셋 오염 방지)`, `${overlap.length}건`);
+  }
+  // 봉인셋이 튜닝셋과도 겹치면 "봉인"이 의미 없습니다
+  const tuneKeys = new Set(loadTsv("data/real-tune.tsv").map((r) => norm(r.text)));
+  const sealedRows = loadTsv("data/real-test-sealed.tsv");
+  const dup = sealedRows.filter((r) => tuneKeys.has(norm(r.text)));
+  check(dup.length === 0, "봉인셋이 튜닝셋과 겹치지 않음", `${dup.length}건`);
+}

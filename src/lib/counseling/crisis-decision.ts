@@ -12,6 +12,7 @@
 import type { GuardReason } from "./crisis-guards.ts";
 import { evaluateGuard } from "./crisis-guards.ts";
 import { classifyCrisis } from "./crisis-keywords.ts";
+import { isNegated, stripNegatedCrisis } from "./crisis-negation.ts";
 
 export interface DecisionRule {
   /** NB 위기 확률 임계값 */
@@ -32,9 +33,11 @@ export interface DecisionInput {
 
 export interface Decision {
   detected: boolean;
-  by: "keyword" | "stats" | "guard" | "below";
+  by: "keyword" | "stats" | "guard" | "negation" | "below";
   keyword: string | null;
   guard: GuardReason;
+  /** 부정 표현을 제거한 문장 (디버깅용) */
+  stripped?: string;
 }
 
 /**
@@ -53,6 +56,25 @@ export interface Decision {
 export function judgeCrisis(rule: DecisionRule, input: DecisionInput): Decision {
   const keyword = classifyCrisis(input.text);
   const guard = evaluateGuard(input.text);
+
+  // 부정된 위기 표현은 위기가 아닙니다. 통계 채널 점수도 부정 표현을 뺀 문장으로 계산합니다.
+  // (app 쪽 analyzeCrisis 가 이미 뺀 점수를 넘겨 주므로, 여기서는 확실히 하기 위해 한 번 더 확인합니다.)
+  if (isNegated(input.text) && keyword === null) {
+    const stripped = stripNegatedCrisis(input.text);
+    return {
+      detected: false,
+      by: "negation",
+      keyword: null,
+      guard,
+      stripped,
+    };
+  }
+
+  // 소망 가드("~고 싶어"만 있음)는 통계 채널용입니다. 명시적 위기 키워드가 있으면
+  // 가드는 적용하지 않습니다 — "인생 그만 살고싶다"를 막았던 실측 버그의 수정입니다.
+  if (keyword !== null && guard === "wish-only") {
+    return { detected: true, by: "keyword", keyword, guard: null };
+  }
 
   if (keyword !== null) {
     // 가드는 명시적 키워드보다 우선합니다: "자해 예방 수칙을 학교에서 배웠어"(키워드=자해)처럼

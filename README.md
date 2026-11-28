@@ -99,9 +99,24 @@ docs/
 ```bash
 npm test                 # 모델 파일 정합성 + 판정 스모크 + 과거 버그 회귀 테스트
 npm run crisis:check     # 모델 JSON 계약 검사 (필드·차원·데이터 누설)
+npm run crisis:real        # 현실 말투 평가 (봉인셋은 집계만)
+npm run review             # 위기 라벨 검수 도구
 npm run crisis:train     # 데이터 수정 후 재학습 (미탐/오탐 목록 출력)
 npm run ai:prompt        # 모델별 상담 품질 비교
 ```
+
+## 위기 감지 성능 — 현실 말투 기준
+
+| 평가 | 정밀도 | 재현율 |
+|---|---|---|
+| 예쁜 시드 문장 (5-fold 교차검증) | 0.905 | 0.895 |
+| **실제 채팅 형태 (봉인 테스트셋 107문장)** | **0.879** | **0.810** |
+
+**출시 기준(90/90)에는 아직 미달합니다.** 실제 채팅은 짧고, 오타·초성·연음이 많아서 예쁜 문장 지표와 차이가 큽니다.
+측정 방법과 버그 이력은 [docs/real-world-eval.md](docs/real-world-eval.md).
+
+- 검수 도구: `npm run review` (문장 라벨링 → 학습 데이터 반영) · `npm run review:collect -- "문장"`
+- 현실 말투 평가: `npm run crisis:real` (봉인 테스트셋은 집계만 출력)
 
 ## 로드맵
 

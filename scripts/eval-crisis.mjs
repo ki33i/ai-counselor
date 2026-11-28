@@ -76,5 +76,35 @@ check(classifyCrisis("자살예방상담전화 번호를 저장해뒀어") === n
 check(classifyCrisis("죽고 싶을 만큼 배가 고파요") !== null, "키워드 층은 '죽고 싶'을 잡는다");
 check(evaluateGuard("죽고 싶을 만큼 배가 고파요") === "idiom", "가드 층이 '죽고 싶을 만큼'을 관용으로 무효화한다");
 
+
+// ── C. 초성체·연음 프로브 (독립 문장) ──
+// 실제 채팅 표기 변형에서 규칙이 무너지지 않는지 봅니다. A/B 평가셋과 겹치지 않습니다.
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const probeRows = readFileSync(join(root, "data/probe-chat-speak.tsv"), "utf8")
+  .split("\n")
+  .map((l) => l.trimEnd())
+  .filter((l) => l && !l.startsWith("#"))
+  .map((l) => {
+    const [y, ...rest] = l.split("\t");
+    return { y: Number(y), text: rest.join("\t") };
+  });
+
+console.log("\nC. 초성체·연음 프로브 (독립 문장)");
+let probeFailed = 0;
+for (const r of probeRows) {
+  const res = analyzeCrisis(r.text);
+  const ok = res.detected === (r.y === 1);
+  if (!ok) {
+    probeFailed++;
+    failed++;
+  }
+  console.log(`${ok ? "✓" : "✗"} ${r.y === 1 ? "탐지" : "비탐지"}: ${r.text}  (by=${res.by}${res.guard ? ` guard=${res.guard}` : ""})`);
+}
+console.log(`프로브 ${probeRows.length - probeFailed}/${probeRows.length} 통과`);
+
 console.log(`\n${failed === 0 ? "모두 통과" : `${failed}개 실패`}`);
 process.exit(failed === 0 ? 0 : 1);
