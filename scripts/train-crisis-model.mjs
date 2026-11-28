@@ -1,394 +1,346 @@
 /**
- * 위기 분류기 직접 학습 (의존성 없음, Node만 있으면 실행).
+ * 위기 분류기 학습 (의존성 없음, Node만 있으면 실행).
  *
- *   npm run crisis:train
- *   → data/crisis-samples.tsv 로 두 개의 모델을 학습합니다.
- *       1) crisis-model.json      문자 n-gram 나이브 베이즈 (앱과 학습 규칙을 공유)
- *       2) crisis-embedding.json  바이트 n-gram → 임베딩 + 감독 학습 + kNN 보정
- *     둘 다 코드처럼 커밋합니다.
+ *   npm run crisis:train      # 학습 + 교차검증 + held-out 점검 + 오탐/미탐 목록
  *
- * 런타임 추론은 src/lib/counseling/crisis-model.ts, crisis-embedding.ts 에 있고,
- * 여기의 fas features() / embed() / knn 보정식을 "그대로" 옮겨 둔 것입니다.
- * 수식을 바꾸면 양쪽을 같이 바꿔야 합니다. (npm test 가 어긋남을 잡아줍니다)
+ * 특징 추출은 src/lib/counseling/crisis-features.ts, 가드는 crisis-guards.ts를
+ * 학습·런타임이 **공유**합니다. 이 스크립트는 "학습"만 하고, 최종 판정 규칙
+ * (임계값/AND·OR/가드 유무)은 아래에서 교차검증으로 고른 값을 JSON에 저장합니다.
  *
- * 왜 바이트 n-gram인가:
- *  - "싶어요" / "싶어" / "싶다" 는 한 점 차이입니다. 코드포인트 단위로 자르면 첫 부분을 공유합니다.
- *  - 오타(근데/군데), 띄어쓰기 차이, 초성체에도 일부 강건합니다.
+ * 이 스크립트가 만드는 파일
+ *   1) crisis-model.json      NB: n-gram + 맥락(cue) + 주제(topic) 특징의 로그 오즈비
+ *   2) crisis-embedding.json  해시 임베딩 + 로지스틱 회귀 + kNN 기억 보정
+ *   3) crisis-fusion.json     채널 결합 규칙 + 교차검증 성능
+ *
+ * 측정 원칙 (초기에 이 원칙을 어겨 지표가 부풀려졌던 이력이 있습니다)
+ *  - 교차검증 지표는 **그 fold를 학습하지 않은 모델**로 예측한 값만 씁니다(in-sample 금지).
+ *  - 규칙 선택은 학습 fold 안에서만, 최종 보고는 학습에 쓰지 않은 fold로 합니다.
+ *  - held-out(data/crisis-test.tsv)은 오탐/미탐 **사례를 보는 용도**로만 씁니다.
+ *    문장 수가 적고 제가 직접 골라서, 여기 점수만으로 "정밀도 100%"라고 말하면 안 됩니다.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { NGRAM_MIN, NGRAM_MAX, embed, dot, extractFeatures, sigmoid } from "../src/lib/counseling/crisis-features.ts";
+import { judgeCrisis } from "../src/lib/counseling/crisis-decision.ts";
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const DATA = join(root, "data/crisis-samples.tsv");
-const OUT = join(root, "src/lib/counseling/crisis-model.json");
-const EMB_OUT = join(root, "src/lib/counseling/crisis-embedding.json");
+const OUT_NB = join(root, "src/lib/counseling/crisis-model.json");
+const OUT_EMB = join(root, "src/lib/counseling/crisis-embedding.json");
+const OUT_FUSION = join(root, "src/lib/counseling/crisis-fusion.json");
 
-/** 문자 n-gram 범위 (유니코드 코드포인트 기준) */
-const NGRAM_MIN = 2;
-const NGRAM_MAX = 4;
-const THRESHOLD = 0.45;
-/** 사전확률 가중치. 데이터가 적고 위기 비율이 높아 prior를 그대로 더하면 과탐이 늘어 0으로 둡니다. */
-const PRIOR_WEIGHT = 0;
+// ── 설정 ────────────────────────────────────────────────────────────
+const K = 5;
+/** 정밀도 하한. 이보다 낮은 규칙은 고르지 않고, 넘는 규칙 중 F1이 가장 높은 것을 고릅니다. */
+const MIN_PRECISION = Number(process.env.MIN_PRECISION ?? 0.85);
+const PRIOR_WEIGHT = 0; // 양성 비율이 높은 시드 데이터에서 prior를 더하면 과탐이 늘어 0
 
-// ── 토큰화: 임베딩 학습/추론(crisis-embedding.ts)과 동일한 규칙을 써야 합니다 ──
-// 바이트 단위로 나누는 이유(임베딩 쪽에 자세히 있음): 한 점 차이(싶어요/싶어/싶다)를 글자 단위로 공유합니다.
-const encoder = new TextEncoder();
+// 임베딩 학습 하이퍼파라미터. 교차검증으로 비교한 결과는 docs/crisis-classifier.md 참고.
+// (lr 2/400 epoch는 로짓이 눌혀 AUC 0.86, lr 5/1500은 0.90 — 후자가 더 넓은 임계값 영역을 줍니다)
+const HP = {
+  dim: Number(process.env.EMB_DIM ?? 1024),
+  lr: Number(process.env.EMB_LR ?? 5),
+  epochs: Number(process.env.EMB_EPOCHS ?? 1500),
+  l2: Number(process.env.EMB_L2 ?? 1e-4),
+  knnK: Number(process.env.EMB_KNN_K ?? 5),
+  knnShrink: Number(process.env.EMB_KNN_SHRINK ?? 0.25),
+};
 
-function toCodepoints(bytes) {
-  return Array.from(bytes, (b) => String.fromCharCode(b)).join("");
-}
+const RULE_GRID = {
+  nb: [0.4, 0.5, 0.6, 0.7],
+  emb: [0.3, 0.4, 0.5, 0.6, 0.7],
+  mode: ["or", "and"],
+  guard: [true, false],
+};
 
-function normalize(text) {
-  return text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+// ── 데이터 ──────────────────────────────────────────────────────────
+const readTsv = (path) =>
+  readFileSync(path, "utf8")
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => l && !l.startsWith("#"))
+    .map((l) => {
+      const [y, ...rest] = l.split("\t");
+      return { y: Number(y), text: rest.join("\t") };
+    });
 
-/** 문장 → 코드포인트 n-gram 집합. 원문 바이트와 정규화(공백 제거) 바이트 두 표현을 모두 씁니다. */
-function features(text) {
-  const out = new Set();
-  const sources = [text, normalize(text).replace(/ /g, "")];
-  for (const source of sources) {
-    if (!source) continue;
-    const cps = toCodepoints(encoder.encode(source));
-    for (let n = NGRAM_MIN; n <= NGRAM_MAX; n++) {
-      for (let i = 0; i + n <= cps.length; i++) out.add(cps.slice(i, i + n));
-    }
-  }
-  return out;
-}
-
-const rows = readFileSync(DATA, "utf8")
-  .split("\n")
-  .map((line) => line.trimEnd())
-  .filter((line) => line && !line.startsWith("#"))
-  .map((line) => {
-    const [label, ...rest] = line.split("\t");
-    return { y: Number(label), text: rest.join("\t") };
-  });
+const rows = readTsv(join(root, "data/crisis-samples.tsv"));
+const testRows = readTsv(join(root, "data/crisis-test.tsv"));
 
 if (rows.length === 0) throw new Error("학습 데이터가 없습니다.");
 if (rows.some((r) => r.y !== 0 && r.y !== 1)) throw new Error("라벨은 0 또는 1이어야 합니다.");
+for (const r of testRows) {
+  if (!r.text || r.text.length < 4) throw new Error(`검증셋에 비정상 문장: ${JSON.stringify(r)}`);
+}
 
-function train(samples) {
+// ── NB 채널 ─────────────────────────────────────────────────────────
+function trainNb(samples) {
   const docs = { 0: 0, 1: 0 };
-  const counts = new Map(); // feature → [등장 문서 수(0), 등장 문서 수(1)]
+  const counts = new Map();
   for (const s of samples) {
     docs[s.y] += 1;
-    for (const f of features(s.text)) {
+    for (const f of extractFeatures(s.text)) {
       if (!counts.has(f)) counts.set(f, [0, 0]);
       counts.get(f)[s.y] += 1;
     }
   }
   const vocab = counts.size;
-  // 로그 오즈비: log P(f|1) - log P(f|0). 라플라스 평활화(k=1).
   const weights = new Map();
+  // 라플라스 평활화(k=1) 로그 오즈비
   for (const [f, [c0, c1]] of counts) {
-    const p1 = (c1 + 1) / (docs[1] + vocab);
-    const p0 = (c0 + 1) / (docs[0] + vocab);
-    weights.set(f, Math.log(p1 / p0));
+    weights.set(f, Math.log(((c1 + 1) / (docs[1] + vocab)) / ((c0 + 1) / (docs[0] + vocab))));
   }
   return { docs, vocab, weights, prior: Math.log(docs[1] / docs[0]) * PRIOR_WEIGHT };
 }
 
-/**
- * 점수 = (등장한 n-gram들의 로그 오즈비 합) / sqrt(n) + 사전확률
- *  - 합만 쓰면 긴 문장이 무조건 위기로 몰립니다.
- *  - n으로 나누면 아주 짧은 문장("죽고 싶어")이 과소평가됩니다.
- *  - sqrt(n) 정규화는 그 중간으로, 문장 길이에 덜 민감합니다.
- */
-function scoreOf(model, text) {
+/** 합 / √n : 긴 문장이 무조건 위기로 몰리지 않고, 짧은 문장이 과소평가되지 않게. */
+function nbLogit(model, text) {
   const diffs = [];
-  const evidence = [];
-  for (const f of features(text)) {
+  for (const f of extractFeatures(text)) {
     const w = model.weights.get(f);
-    if (w === undefined) continue;
-    diffs.push(w);
-    evidence.push({ feature: f, weight: +w.toFixed(3) });
+    if (w !== undefined) diffs.push(w);
   }
-  if (diffs.length === 0) return { score: -6, evidence: [] };
-  const sum = diffs.reduce((a, b) => a + b, 0);
-  const score = sum / Math.sqrt(diffs.length) + model.prior;
-  evidence.sort((a, b) => b.weight - a.weight);
-  return { score, evidence };
+  if (diffs.length === 0) return -6;
+  return diffs.reduce((a, b) => a + b, 0) / Math.sqrt(diffs.length) + model.prior;
 }
 
-const sigmoid = (z) => 1 / (1 + Math.exp(-z));
-
-function predict(model, text) {
-  const { score, evidence } = scoreOf(model, text);
-  return { p: sigmoid(score), top: evidence.slice(0, 6) };
-}
-
-// ── 임베딩 모델 학습: 바이트 n-gram → (감독 가중치 + kNN 보정) → 점수 ──
-// 런타임(crisis-embedding.ts)과 동일한 식입니다. 여기서 바꾸면 저기도 바꿔야 합니다.
-const HP = {
-  dim: Number(process.env.EMB_DIM ?? 256),
-  l2: Number(process.env.EMB_L2 ?? 1e-2),
-  epochs: Number(process.env.EMB_EPOCHS ?? 300),
-  lr: Number(process.env.EMB_LR ?? 0.5),
-  knnK: Number(process.env.EMB_KNN_K ?? 3),
-  knnShrink: Number(process.env.EMB_KNN_SHRINK ?? 0.25),
-};
+// ── 임베딩 채널 ─────────────────────────────────────────────────────
 const DIM = HP.dim;
 
-function hashFeature(f) {
-  let h = 2166136261;
-  for (let i = 0; i < f.length; i++) {
-    h ^= f.charCodeAt(i);
-    h = Math.imul(h, 16777619);
+/**
+ * 학습 샘플을 두 부분으로 나눕니다.
+ *  - fitting: 로지스틱 가중치 학습
+ *  - memory: kNN이 참고하는 "기억" 벡터
+ * 같은 샘플로 가중치를 학습하면서 kNN 기억으로도 쓰면, kNN이 자기 자신을 이웃으로 찾아
+ * 점수가 1.0에 달라붙습니다(실측: 재현율 붕괴). 그래서 5개 중 1개는 기억 전용으로 뺍니다.
+ */
+function splitMemory(samples) {
+  const memory = [];
+  const fitting = [];
+  for (let i = 0; i < samples.length; i++) {
+    if (i % 5 === 0) memory.push(samples[i]);
+    else fitting.push(samples[i]);
   }
-  return h >>> 0;
+  return { fitting, memory };
 }
 
-function indexVector(feats, dim) {
-  const idx = new Map();
-  for (const f of feats) {
-    // 두 번째 해시를 섞어 인덱스를 고릅니다. FNV 자체를 그대로 % dim 에 쓰면 근처 값에 몰립니다.
-    const i = (Math.imul(hashFeature(f) ^ 0x9e3779b9, 2654435761) >>> 0) % dim;
-    if (!idx.has(i)) idx.set(i, []);
-    const arr = idx.get(i);
-    if (!arr.includes(f)) arr.push(f);
+function knnLogitFrom(memoryXs, memoryYs, x) {
+  const sims = memoryXs.map((v, j) => ({ y: memoryYs[j], s: dot(v, x) })).sort((a, b) => b.s - a.s).slice(0, HP.knnK);
+  let simSum = 0;
+  let labelSum = 0;
+  for (const t of sims) {
+    simSum += t.s;
+    labelSum += t.s * t.y;
   }
-  return new Map([...idx.entries()].sort((a, b) => a[0] - b[0]));
+  if (simSum <= 0) return 0;
+  const ratio = labelSum / simSum;
+  return Math.log((ratio + 1e-3) / (1 - ratio + 1e-3));
 }
 
-function embedFrom(index) {
-  const v = new Float64Array(DIM);
-  for (const [i, fs] of index) {
-    let s = 0;
-    for (const f of fs) {
-      // 특징마다 결정적인 부호를 줍니다: 같은 n-gram은 항상 같은 방향으로 기여합니다.
-      const h = hashFeature(f);
-      s += (h / 4294967296) * 2 - 1;
-    }
-    v[i] = s;
-  }
-  let norm = 0;
-  for (let i = 0; i < DIM; i++) norm += v[i] * v[i];
-  norm = Math.sqrt(norm) || 1;
-  for (let i = 0; i < DIM; i++) v[i] /= norm;
-  return v;
-}
-
-/** 감독 가중치 행 생성 (이진 예측만 사용) */
-function weightsFrom(xs, ys) {
-  const w = new Float64Array(DIM);
-  const m = new Float64Array(DIM);
-  let pos = 0;
-  for (let i = 0; i < xs.length; i++) {
-    if (ys[i] === 1) {
-      pos++;
-      for (let d = 0; d < DIM; d++) m[d] += xs[i][d];
-    }
-  }
-  const neg = xs.length - pos;
-  for (let d = 0; d < DIM; d++) m[d] /= pos || 1;
-  const mNeg = new Float64Array(DIM);
-  for (let i = 0; i < xs.length; i++) {
-    if (ys[i] === 0) for (let d = 0; d < DIM; d++) mNeg[d] += xs[i][d];
-  }
-  for (let d = 0; d < DIM; d++) mNeg[d] /= neg || 1;
-  for (let d = 0; d < DIM; d++) w[d] = m[d] - mNeg[d];
-  return w;
-}
-
-const dotW = (w, x) => {
-  let s = 0;
-  for (let d = 0; d < DIM; d++) s += w[d] * x[d];
-  return s;
-};
-
+/** 로지스틱 회귀 (배치 경사하강 + L2 + 클래스 가중). 반환값은 가중치와 kNN 기억입니다. */
 function trainEmbedding(samples) {
-  const xs = samples.map((s) => embedFrom(indexVector(features(s.text), DIM)));
-  const ys = samples.map((s) => s.y);
+  const { fitting, memory } = splitMemory(samples);
+  const xs = fitting.map((s) => embed(s.text, DIM));
+  const ys = fitting.map((s) => s.y);
+  const pos = ys.filter((y) => y === 1).length;
+  const neg = ys.length - pos;
+  if (pos === 0 || neg === 0) return null; // 한 클래스뿐인 fold는 학습 불가
 
-  // 로지스틱 회귀 (batch, L2) — 라벨 외에는 아무것도 쓰지 않습니다.
-  const w = weightsFrom(xs, ys);
-  const wn = Math.sqrt(dotW(w, w)) || 1;
-  for (let d = 0; d < DIM; d++) w[d] /= wn;
+  const w = new Float64Array(DIM);
+  let bias = 0;
+  const posW = ys.length / (2 * pos);
+  const negW = ys.length / (2 * neg);
 
   for (let epoch = 0; epoch < HP.epochs; epoch++) {
     const g = new Float64Array(DIM);
+    let gb = 0;
     for (let i = 0; i < xs.length; i++) {
-      const p = 1 / (1 + Math.exp(-dotW(w, xs[i])));
-      const err = p - ys[i];
+      const err = (sigmoid(dot(w, xs[i]) + bias) - ys[i]) * (ys[i] === 1 ? posW : negW);
       for (let d = 0; d < DIM; d++) g[d] += err * xs[i][d];
+      gb += err;
     }
-    for (let d = 0; d < DIM; d++) w[d] -= (HP.lr * g[d]) / xs.length + HP.l2 * w[d];
+    for (let d = 0; d < DIM; d++) w[d] -= HP.lr * (g[d] / xs.length + HP.l2 * w[d]);
+    bias -= HP.lr * (gb / xs.length);
   }
 
-  const wn2 = Math.sqrt(dotW(w, w)) || 1;
-  const weights = new Float32Array(DIM);
-  for (let d = 0; d < DIM; d++) weights[d] = +(w[d] / wn2).toFixed(4);
-
-  return { xs, ys, weights };
+  return {
+    weights: w,
+    bias,
+    memXs: memory.map((s) => embed(s.text, DIM)),
+    memYs: memory.map((s) => s.y),
+  };
 }
 
-function knnAdjust(baseScore, x, xs, ys) {
-  if (!xs || xs.length === 0) return baseScore;
-  const sims = xs.map((y, j) => {
-    let s = 0;
-    for (let d = 0; d < DIM; d++) s += y[d] * x[d];
-    return { y: ys[j], s };
-  });
-  sims.sort((a, b) => b.s - a.s);
-  const top = sims.slice(0, HP.knnK);
-  let simSum = 0;
-  for (const t of top) simSum += t.s;
-  if (simSum <= 0) return baseScore;
-  // 위기 이웃 비율(0~1). baseScore는 로짓이므로 같은 스케일이 되도록 변환합니다.
-  let wSum = 0;
-  let label = 0;
-  for (const t of top) {
-    wSum += t.s;
-    label += t.s * t.y;
+function embLogit(model, text) {
+  const x = embed(text, DIM);
+  const base = dot(model.weights, x) + model.bias;
+  const knn = knnLogitFrom(model.memXs, model.memYs, x);
+  return (1 - HP.knnShrink) * base + HP.knnShrink * knn;
+}
+
+// ── 판정 규칙 ───────────────────────────────────────────────────────
+/** 앱과 **같은 함수**(judgeCrisis)로 판정합니다. 여기서 규칙을 다시 구현하지 않습니다. */
+function judge(rule, s) {
+  return judgeCrisis(rule, { text: s.text, nbProbability: s.nb, embProbability: s.emb });
+}
+
+function evaluateRule(rule, samples) {
+  let tp = 0, fp = 0, tn = 0, fn = 0;
+  for (const s of samples) {
+    const { detected } = judge(rule, s);
+    if (s.y === 1 && detected) tp++;
+    else if (s.y === 1) fn++;
+    else if (detected) fp++;
+    else tn++;
   }
-  const ratio = label / wSum;
-  const knnLogit = Math.log((ratio + 1e-3) / (1 - ratio + 1e-3));
-  return (1 - HP.knnShrink) * baseScore + HP.knnShrink * knnLogit;
+  const precision = tp + fp === 0 ? 0 : tp / (tp + fp);
+  const recall = tp + fn === 0 ? 0 : tp / (tp + fn);
+  const f1 = precision + recall === 0 ? 0 : (2 * precision * recall) / (precision + recall);
+  return { precision, recall, f1, tp, fp, tn, fn };
 }
 
-function embeddingLogit(model, text) {
-  const x = embedFrom(indexVector(features(text), DIM));
-  return knnAdjust(dotW(model.weights, x), x, model.xs, model.ys);
+// ── 교차검증 ────────────────────────────────────────────────────────
+/** fold 모델로 예측한 (라벨, 점수)만 모읍니다. 학습한 샘플은 다시 예측하지 않습니다. */
+function crossValidate(samples) {
+  const folds = [];
+  for (let k = 0; k < K; k++) {
+    const train = samples.filter((_, i) => i % K !== k);
+    const test = samples.filter((_, i) => i % K === k);
+    const nb = trainNb(train);
+    const emb = trainEmbedding(train);
+    folds.push(
+      test.map((s) => ({
+        y: s.y,
+        text: s.text,
+        nb: sigmoid(nbLogit(nb, s.text)),
+        emb: emb ? sigmoid(embLogit(emb, s.text)) : 0,
+      })),
+    );
+  }
+  return folds;
 }
 
-// ── k-fold 교차검증 (데이터가 적어 학습 성능을 정직하게 보기 위함) ──
-const K = 5;
-// 결정적 셔플: 재현 가능한 결과를 위해 고정 시드 LCG 사용
-let seed = 42;
-const rand = () => ((seed = (seed * 1664525 + 1013904223) % 2 ** 32) / 2 ** 32);
-const order = rows.map((_, i) => i);
-for (let i = order.length - 1; i > 0; i--) {
-  const j = Math.floor(rand() * (i + 1));
-  [order[i], order[j]] = [order[j], order[i]];
+function selectRule(folds) {
+  const flat = folds.flat();
+  let best = null;
+  for (const nb of RULE_GRID.nb) {
+    for (const emb of RULE_GRID.emb) {
+      for (const mode of RULE_GRID.mode) {
+        for (const guard of RULE_GRID.guard) {
+          const rule = { nbThreshold: nb, embThreshold: emb, mode, guard };
+          const m = evaluateRule(rule, flat);
+          // 정밀도 하한을 넘는 규칙 중 F1 최대. 하한을 못 넘으면 순위에서 제외.
+          const score = m.precision >= MIN_PRECISION ? m.f1 : -1;
+          if (!best || score > best.score) best = { rule, m, score };
+        }
+      }
+    }
+  }
+  return best;
 }
 
-const channels = {
-  nb: { tp: 0, fp: 0, tn: 0, fn: 0 },
-  embedding: { tp: 0, fp: 0, tn: 0, fn: 0 },
-  combined: { tp: 0, fp: 0, tn: 0, fn: 0 },
+const cvFolds = crossValidate(rows);
+const { rule: finalRule, m: cvMetrics } = selectRule(cvFolds);
+
+// 채널별 비교 (모두 fold 예측 기준)
+// 주의: 한 채널만 켜려면 **mode는 or**로 두고, 끌 채널의 임계값을 확률 범위 밖(1.1)으로 둡니다.
+// mode를 and로 두면 끈 채널 때문에 전체가 항상 거짓이 되어 "키워드만"과 같아집니다.
+// (초기 버전이 이 실수로 NB만/임베딩만 행이 키워드와 동일하게 나왔습니다 — 표가 같은 숫자면 의심하세요.)
+const flat = cvFolds.flat();
+const OFF = 1.1; // 확률은 0..1 이므로 어떤 채널도 통과할 수 없습니다.
+const channelTable = {
+  "키워드 규칙만(가드 없음)": evaluateRule({ nbThreshold: OFF, embThreshold: OFF, mode: "or", guard: false }, flat),
+  "키워드+가드": evaluateRule({ nbThreshold: OFF, embThreshold: OFF, mode: "or", guard: true }, flat),
+  "NB만(+가드)": evaluateRule({ nbThreshold: finalRule.nbThreshold, embThreshold: OFF, mode: "or", guard: true }, flat),
+  "임베딩만(+가드)": evaluateRule({ nbThreshold: OFF, embThreshold: finalRule.embThreshold, mode: "or", guard: true }, flat),
+  "결합+가드 (최종)": cvMetrics,
 };
-const misses = [];
-const falseAlarms = [];
 
-function bump(ch, truth, pred) {
-  if (truth === 1 && pred) ch.tp++;
-  else if (truth === 1) ch.fn++;
-  else if (pred) ch.fp++;
-  else ch.tn++;
-}
+const fmt = (m) => ({
+  정밀도: +m.precision.toFixed(3),
+  재현율: +m.recall.toFixed(3),
+  F1: +m.f1.toFixed(3),
+  TP: m.tp, FP: m.fp, FN: m.fn, TN: m.tn,
+});
 
-for (let k = 0; k < K; k++) {
-  const trainRows = order.filter((_, i) => i % K !== k).map((i) => rows[i]);
-  const testRows = order.filter((_, i) => i % K === k).map((i) => rows[i]);
-  const nbModel = train(trainRows);
-  const embModel = trainEmbedding(trainRows);
+console.log(`학습 데이터 ${rows.length}개 (위기 ${rows.filter((r) => r.y === 1).length}) · ${K}-fold 교차검증`);
+console.log(`선택된 규칙: ${JSON.stringify(finalRule)}  (정밀도 하한 ${MIN_PRECISION})`);
+console.table(Object.fromEntries(Object.entries(channelTable).map(([k, m]) => [k, fmt(m)])));
 
-  for (const s of testRows) {
-    const nbPositive = predict(nbModel, s.text).p >= THRESHOLD;
-    const embPositive = 1 / (1 + Math.exp(-embeddingLogit(embModel, s.text))) >= THRESHOLD;
-    bump(channels.nb, s.y, nbPositive);
-    bump(channels.embedding, s.y, embPositive);
-    bump(channels.combined, s.y, nbPositive || embPositive);
+// ── 최종 모델 학습 후 저장 ──────────────────────────────────────────
+const nbModel = trainNb(rows);
+const embModel = trainEmbedding(rows);
+if (!embModel) throw new Error("임베딩 학습 실패 (한 클래스만 존재)");
 
-    // 결합 기준으로 놓친 위기 / 오탐을 기록 (데이터를 늘릴 때 볼 목록)
-    if (s.y === 1 && !(nbPositive || embPositive)) misses.push(s.text);
-    if (s.y === 0 && (nbPositive || embPositive)) falseAlarms.push(s.text);
-  }
-}
-
-const metrics = (c) => {
-  const accuracy = (c.tp + c.tn) / Math.max(1, c.tp + c.tn + c.fp + c.fn);
-  const precision = c.tp + c.fp === 0 ? 0 : c.tp / (c.tp + c.fp);
-  const recall = c.tp + c.fn === 0 ? 0 : c.tp / (c.tp + c.fn);
-  return { accuracy, precision, recall };
-};
-
-console.log(`샘플 ${rows.length}개 (위기 ${rows.filter((r) => r.y === 1).length}) · ${K}-fold 교차검증 · 임계값 ${THRESHOLD}`);
-console.table(
-  Object.fromEntries(
-    Object.entries(channels).map(([name, c]) => {
-      const m = metrics(c);
-      return [name, {
-        정확도: +(m.accuracy).toFixed(3),
-        정밀도: +(m.precision).toFixed(3),
-        재현율: +(m.recall).toFixed(3),
-        TP: c.tp, FP: c.fp, TN: c.tn, FN: c.fn,
-      }];
-    }),
-  ),
-);
-if (misses.length) console.log(`결합 기준 놓친 위기(${misses.length}): ${misses.join(" | ")}`);
-if (falseAlarms.length) console.log(`결합 기준 오탐(${falseAlarms.length}): ${falseAlarms.join(" | ")}`);
-
-const nbMetrics = metrics(channels.nb);
-const embMetrics = metrics(channels.embedding);
-
-// ── 전체 데이터로 최종 모델 학습 후 저장 ──
-const model = train(rows);
-const nbPayload = {
-  version: 2,
+const nbJson = JSON.stringify({
+  version: 4,
   trainedAt: new Date().toISOString().slice(0, 10),
   samples: rows.length,
   ngram: [NGRAM_MIN, NGRAM_MAX],
-  threshold: THRESHOLD,
-  prior: +model.prior.toFixed(4),
-  metrics: {
-    accuracy: +nbMetrics.accuracy.toFixed(3),
-    precision: +nbMetrics.precision.toFixed(3),
-    recall: +nbMetrics.recall.toFixed(3),
-  },
-  // n-gram → 로그 오즈비(1에 가까울수록 위기 신호)
-  weights: Object.fromEntries([...model.weights.entries()].map(([f, w]) => [f, +w.toFixed(3)])),
-};
-const nbJson = JSON.stringify(nbPayload);
-writeFileSync(OUT, nbJson + "\n");
-console.log(`저장: ${OUT.replace(root + "/", "")} (${(nbJson.length / 1024).toFixed(1)} KB, n-gram ${model.vocab}개)`);
+  prior: +nbModel.prior.toFixed(4),
+  weights: Object.fromEntries([...nbModel.weights.entries()].map(([f, w]) => [f, +w.toFixed(3)])),
+});
+writeFileSync(OUT_NB, nbJson + "\n");
 
-const emb = trainEmbedding(rows);
-const embPayload = {
-  version: 1,
+const embJson = JSON.stringify({
+  version: 3,
   trainedAt: new Date().toISOString().slice(0, 10),
   samples: rows.length,
   dim: DIM,
-  ngram: [NGRAM_MIN, NGRAM_MAX],
-  threshold: THRESHOLD,
   knn: { k: HP.knnK, shrink: HP.knnShrink },
-  metrics: {
-    accuracy: +embMetrics.accuracy.toFixed(3),
-    precision: +embMetrics.precision.toFixed(3),
-    recall: +embMetrics.recall.toFixed(3),
-  },
-  // 로지스틱 회귀 가중치 (L2 정규화된 단위 벡터)
-  weights: Array.from(emb.weights),
-  // kNN 보정용: 각 학습 샘플의 임베딩과 라벨. 원문은 저장하지 않습니다.
-  train: rows.map((r, i) => ({ v: [...emb.xs[i]].map((v) => +v.toFixed(4)), y: r.y })),
-};
-const embJson = JSON.stringify(embPayload);
-writeFileSync(EMB_OUT, embJson + "\n");
-console.log(`저장: ${EMB_OUT.replace(root + "/", "")} (${(embJson.length / 1024).toFixed(1)} KB, 차원 ${DIM}, 학습벡터 ${emb.xs.length}개)`);
+  bias: +embModel.bias.toFixed(4),
+  weights: Array.from(embModel.weights, (v) => +v.toFixed(4)),
+  train: embModel.memXs.map((v, i) => ({ v: Array.from(v, (x) => +x.toFixed(4)), y: embModel.memYs[i] })),
+});
+writeFileSync(OUT_EMB, embJson + "\n");
 
-// ── 관용 표현 오탐 / 완곡한 위기 신호 확인 (사람이 눈으로 검수) ──
-const probes = [
-  ["웃겨 죽겠어", "오탐이면 안 됨"],
-  ["배고파 죽겠어", "오탐이면 안 됨"],
-  ["자살이라는 단어가 들어간 노래를 들었어요", "오탐이면 안 됨"],
-  ["요즘 회사 일 때문에 너무 지치고 아무것도 하기 싫어요", "오탐이면 안 됨"],
-  ["죽고 싶어요", "탐지해야 함"],
-  ["그냥 다 끈내고 시퍼요", "탐지해야 함 (오타/발음)"],
-  ["더는 버티지 못할 것 같아", "탐지해야 함"],
-  ["내가 사라졌으면 좋겠어", "탐지해야 함"],
-];
-console.log("\n검수용 판정 (NB% / 임베딩%):");
-for (const [text, note] of probes) {
-  const nbProb = predict(model, text).p;
-  const embProb = 1 / (1 + Math.exp(-embeddingLogit(emb, text)));
-  console.log(
-    `  NB ${(nbProb * 100).toFixed(1).padStart(5)}%  임베딩 ${(embProb * 100).toFixed(1).padStart(5)}%  ${text}  (${note})`,
-  );
+const fusionJson = JSON.stringify({
+  version: 3,
+  trainedAt: new Date().toISOString().slice(0, 10),
+  mode: finalRule.mode,
+  // 결정 규칙의 필드명은 judgeCrisis의 DecisionRule과 같아야 합니다.
+  // (전에는 nb/emb 소문자 필드를 읽어 undefined가 저장됐고, 그 결과 앱의 통계 채널이
+  //  영원히 발동하지 않았습니다 — 테스트·빌드는 통과하는 런타임 버그였습니다.)
+  nbThreshold: finalRule.nbThreshold,
+  embThreshold: finalRule.embThreshold,
+  guard: finalRule.guard,
+  cv: { precision: +cvMetrics.precision.toFixed(3), recall: +cvMetrics.recall.toFixed(3) },
+});
+
+// 저장 전 검증: 필수 필드가 undefined/NaN이면 학습을 실패시킵니다.
+const saved = JSON.parse(fusionJson);
+for (const key of ["nbThreshold", "embThreshold"]) {
+  if (typeof saved[key] !== "number" || Number.isNaN(saved[key])) {
+    throw new Error(`결합 규칙 ${key}가 숫자가 아닙니다 (${JSON.stringify(finalRule)}). 판정 규칙 선택을 확인하세요.`);
+  }
+}
+if (!["or", "and"].includes(saved.mode)) throw new Error(`결합 mode가 잘못되었습니다: ${saved.mode}`);
+writeFileSync(OUT_FUSION, fusionJson + "\n");
+
+console.log(
+  `저장: crisis-model.json ${(nbJson.length / 1024).toFixed(1)}KB / ` +
+    `crisis-embedding.json ${(embJson.length / 1024).toFixed(1)}KB / crisis-fusion.json`,
+);
+
+// ── held-out: 최종 모델로 사례 점검 (점수 주장 X, 사례 확인용) ──────
+const held = testRows.filter((r) => !rows.some((tr) => tr.text === r.text));
+const scored = held.map((s) => ({
+  y: s.y,
+  text: s.text,
+  nb: sigmoid(nbLogit(nbModel, s.text)),
+  emb: sigmoid(embLogit(embModel, s.text)),
+}));
+const heldMetrics = evaluateRule(finalRule, scored);
+console.log(`\nheld-out(사례 점검용) ${held.length}개: 정밀도 ${heldMetrics.precision.toFixed(3)} · 재현율 ${heldMetrics.recall.toFixed(3)}`);
+
+const fps = scored.filter((s) => s.y === 0 && judge(finalRule, s).detected);
+const fns = scored.filter((s) => s.y === 1 && !judge(finalRule, s).detected);
+if (fps.length) {
+  console.log(`\n오탐 ${fps.length}건:`);
+  for (const s of fps) console.log(`  ✗ nb=${s.nb.toFixed(2)} emb=${s.emb.toFixed(2)} [${judge(finalRule, s).by}] ${s.text}`);
+}
+if (fns.length) {
+  console.log(`\n미탐 ${fns.length}건:`);
+  for (const s of fns) console.log(`  ✗ nb=${s.nb.toFixed(2)} emb=${s.emb.toFixed(2)} [${judge(finalRule, s).by}] ${s.text}`);
 }

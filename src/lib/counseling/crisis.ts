@@ -1,19 +1,18 @@
 /**
  * 위기 신호 감지 + 위기 시 안내할 도움 창구.
  *
- * 이 감지는 보조 안전장치입니다. 모델 자체도 시스템 프롬프트의 안전 원칙을 따르지만,
- * 모델 응답과 별개로 UI에서 도움 창구를 항상 확실하게 보여주기 위해 사용합니다.
+ * 이 감지는 보조 안전장치입니다. 모델(시스템 프롬프트)과 별개로, LLM 장애와 무관하게
+ * 서버에서 결정적으로 판정해 도움 창구를 보여주기 위해 씁니다.
  *
- * 두 가지 방식을 OR로 결합합니다 (서로 다른 종류의 미탐을 보완):
- *  1) 키워드 규칙 (`crisis-keywords.ts`) — 명시적 표현은 확실하게 잡습니다.
- *  2) 직접 학습한 분류기 두 채널:
- *     - 나이브 베이즈 (`crisis-model.ts`) — n-gram 근거가 그대로 보입니다.
- *     - 임베딩 + kNN (`crisis-embedding.ts`) — 오타·발음·띄어쓰기 변화에 강간합니다.
+ * 판정은 crisis-decision.ts의 judgeCrisis 한 곳에서만 이뤄집니다(학습 스크립트와 동일).
+ *  - 명시적 키워드 규칙   → 즉시 위기
+ *  - 가드(관용/부정/비자기) → 본인 현재 위기가 아님을 문장이 증명하면 제외
+ *  - 통계 채널(NB, 임베딩) → 임계값 결합
  */
-
-import { classifyCrisis } from "@/lib/counseling/crisis-keywords";
-import { scoreCrisisEmbedding } from "@/lib/counseling/crisis-embedding";
-import { scoreCrisisModel } from "@/lib/counseling/crisis-model";
+import { CRISIS_RULE, CRISIS_RULE_META } from "./crisis-fusion.ts";
+import { judgeCrisis, type DecisionRule } from "./crisis-decision.ts";
+import { scoreCrisisEmbedding } from "./crisis-embedding.ts";
+import { scoreCrisisModel } from "./crisis-model.ts";
 
 export interface CrisisResource {
   name: string;
@@ -28,23 +27,33 @@ export const CRISIS_RESOURCES: CrisisResource[] = [
   { name: "긴급신고", phone: "112 / 119", description: "생명이 위급한 상황" },
 ];
 
+export const CRISIS_MODEL_META = CRISIS_RULE_META;
+
 export interface CrisisDetection {
   detected: boolean;
-  /** 키워드 규칙으로 감지된 경우 그 라벨 */
+  /** 어떤 경로로 판정했는지: keyword | stats | guard | below */
+  by: "keyword" | "stats" | "guard" | "below";
+  /** 키워드 규칙 라벨 */
   keyword: string | null;
-  /** 나이브 베이즈 모델의 위기 확률 */
+  /** 정밀도 가드가 막은 경우 그 이유 */
+  guard: string | null;
   modelProbability: number;
-  /** 임베딩+kNN 채널의 위기 확률 */
   embeddingProbability: number;
 }
 
-export function analyzeCrisis(text: string): CrisisDetection {
-  const keyword = classifyCrisis(text);
+export function analyzeCrisis(text: string, rule: DecisionRule = CRISIS_RULE): CrisisDetection {
   const nb = scoreCrisisModel(text);
   const emb = scoreCrisisEmbedding(text);
+  const decision = judgeCrisis(rule, {
+    text,
+    nbProbability: nb.probability,
+    embProbability: emb.probability,
+  });
   return {
-    detected: keyword !== null || nb.positive || emb.positive,
-    keyword,
+    detected: decision.detected,
+    by: decision.by,
+    keyword: decision.keyword,
+    guard: decision.guard,
     modelProbability: nb.probability,
     embeddingProbability: emb.probability,
   };

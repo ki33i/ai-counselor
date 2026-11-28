@@ -11,7 +11,9 @@
     "ai:prompt": "node scripts/prompt-eval.mjs",
     "crisis:train": "node scripts/train-crisis-model.mjs",
     "crisis:test": "node scripts/eval-crisis.mjs",
-    "test": "npm run crisis:test"
+    "test": "node scripts/check-models.mjs && node scripts/eval-crisis.mjs",
+    "crisis:eval": "node scripts/eval-precision.mjs",
+    "crisis:check": "node scripts/check-models.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

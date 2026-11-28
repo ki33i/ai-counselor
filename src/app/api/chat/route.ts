@@ -65,9 +65,11 @@ export async function POST(request: Request) {
 
   const crisis = analyzeCrisis(messages[messages.length - 1].content);
   if (crisis.detected) {
-    // 어떤 방식으로 잡혔는지 로그에 남겨, 모델/키워드 각각의 기여도를 나중에 확인할 수 있게 합니다.
+    // 어떤 경로로 잡혔는지 남깁니다. 오탐/미탐 검수 때 이 로그가 학습 데이터 후보가 됩니다.
+    // (원문 텍스트는 남기지 않습니다 — 상담 내용은 민감정보입니다.)
     console.log(
-      `[crisis] keyword=${crisis.keyword ?? "-"} nb=${crisis.modelProbability.toFixed(2)} emb=${crisis.embeddingProbability.toFixed(2)}`,
+      `[crisis] by=${crisis.by} keyword=${crisis.keyword ?? "-"} guard=${crisis.guard ?? "-"} ` +
+        `nb=${crisis.modelProbability.toFixed(2)} emb=${crisis.embeddingProbability.toFixed(2)}`,
     );
   }
 
